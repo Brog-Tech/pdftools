@@ -17,6 +17,16 @@ Press Ctrl-C once (or send SIGTERM) to stop it early, then wait: within a few
 seconds the approved gains are restored and the setpoint goes back to the
 start of the leg it was on. ``kill -9`` skips that and leaves the gains under test on.
 
+To carry on from earlier sessions, name their folders (all of them: a session
+saves only its own trials)::
+
+    python -m pdftools.profiles.pidoptimization --resume 2026-12-29_193917
+
+Their candidates are scored again from the saved readings with today's settings
+and given to the optimizers before the first trial. Each direction still
+runs a new baseline and ``--iterations`` new candidates. Add ``--check`` to see
+what would be used.
+
 Tiled gets one run per trial, failed ones included: every reading (``reset``,
 ``pre_roll`` and ``primary`` streams), the scores (``step_scores`` and
 ``trial_scores`` streams) and the gains, band, timing and limits (metadata
@@ -43,13 +53,14 @@ import logging
 import os
 import signal
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import bluesky.plan_stubs as bps
+import numpy as np
 import yaml
 from bluesky.callbacks.buffer import BufferingWrapper
 from bluesky.run_engine import RunEngine
@@ -61,15 +72,19 @@ from pdftools.lakeshore import Cryostat, Lakeshore336
 from pdftools.pid_tuning import (
     BandSpec,
     BandTuning,
+    Gains,
     OperatorLimits,
     RoundTripTuning,
+    ScoreSpec,
     TrialConfig,
     TrialTiming,
     make_ax_optimizer,
 )
 from pdftools.pid_tuning.config import check_trial
 from pdftools.pid_tuning.plans import condition_problems, read_conditions
+from pdftools.pid_tuning.scoring import StepWindow, score_trial
 
+OUTPUT = Path.home() / "pid_optimization"
 LIMITS_FILE = Path(pdftools.pid_tuning.__file__).with_name("pid_limits.yaml")
 
 # Heating 275 -> 285 -> 295 K, then cooling 295 -> 285 -> 275 K. Each direction
@@ -179,13 +194,125 @@ def log_summary(tuning: BandTuning) -> None:
         )
 
 
+def rescore(samples: Path, config: TrialConfig) -> dict[str, float]:
+    """Score a saved trial again with `config`. ValueError if it does not fit."""
+    with samples.open(newline="") as f:
+        readings = list(csv.DictReader(f))
+    rows = [r for r in readings if r["stream"] == "primary"]
+    before = [r for r in readings if r["stream"] == "pre_roll"]
+    if not rows or not before:
+        raise ValueError("no readings")
+
+    def column(name: str) -> np.ndarray:
+        return np.array([float(r[name]) for r in rows])
+
+    band = config.band
+    index, target, started = map(column, ("step_index", "step_target", "step_start"))
+    first = np.unique(index, return_index=True)[1]
+    if not np.allclose(column("ramp"), band.ramp_rate):
+        raise ValueError("another ramp rate")
+    # The setpoint of the readings before the first step is where the leg began.
+    route = [float(before[-1]["setpoint"]), *target[first]]
+    wanted = [band.start, *band.targets]
+    if len(route) != len(wanted) or not np.allclose(route, wanted):
+        raise ValueError(f"another band: {[float(v) for v in route]} K")
+
+    steps = [
+        StepWindow(k, a, b, t0, t0 + config.step_window(b - a), band.ramp_rate)
+        for k, (a, b, t0) in enumerate(
+            zip(wanted[:-1], wanted[1:], started[first], strict=True)
+        )
+    ]
+    metrics = score_trial(
+        column("time"),
+        column("temperature"),
+        steps,
+        ScoreSpec.from_timing(config.timing),
+    )
+    if metrics.status == "invalid":
+        raise ValueError("; ".join(s.problem for s in metrics.steps if s.problem))
+    summary = metrics.summary()
+    return {o: summary[o] for o in OBJECTIVES}
+
+
+def load_previous(
+    folders: Sequence[Path], config: TrialConfig, approved: Sequence[Gains]
+) -> list[dict[str, float]]:
+    """Candidates of earlier sessions in `config`'s direction, for the optimizer.
+
+    Left out, with the reason logged: trials over another band or ramp rate or
+    that cannot be scored, and gains outside today's search box. Old baselines
+    are left out too, as is any candidate that used today's `approved` gains:
+    this session's baseline measures those, and Ax refuses a baseline
+    whose gains it already knows as a candidate.
+    """
+    direction = config.band.direction
+    bounds = SEARCH_BOUNDS[direction]
+    points = []
+    for folder in folders:
+        table = folder / f"results_{direction}.csv"
+        if direction == "heating" and not table.exists():
+            table = folder / "results.csv"  # sessions that only heated
+        if not table.exists():
+            log.info("%s: no %s trials", folder, direction)
+            continue
+        with table.open(newline="") as f:
+            rows = list(csv.DictReader(f))
+        used = 0
+        for row in rows:
+            if row["suggestion_id"] == "baseline":
+                continue
+            gains = {k: float(row[k]) for k in bounds}
+            try:
+                if row["status"] == "invalid":
+                    raise ValueError("it was invalid")
+                if any(
+                    np.allclose(list(gains.values()), g.as_tuple()) for g in approved
+                ):
+                    raise ValueError("these are the approved gains")
+                for k, (low, high) in bounds.items():
+                    if not low <= gains[k] <= high:
+                        raise ValueError(f"{k} is outside the search box")
+                scores = rescore(folder / "samples" / f"{row['trial_id']}.csv", config)
+            except (ValueError, OSError) as e:
+                log.warning(
+                    "Not using %s trial %s %s: %s",
+                    direction,
+                    row["trial_id"],
+                    tuple(gains.values()),
+                    e,
+                )
+                continue
+            points.append({**gains, **scores})
+            used += 1
+        log.info("%s: using %d %s candidates", folder, used, direction)
+    return points
+
+
+def session_folder(name: str) -> Path:
+    """An earlier session, by path or by its name in ~/pid_optimization."""
+    for folder in (Path(name).expanduser(), OUTPUT / name):
+        if any(folder.glob("results*.csv")):
+            return folder.resolve()
+    raise argparse.ArgumentTypeError(f"no results*.csv in {name!r}")
+
+
 def make_tuning(
-    cryostat: Cryostat, heating: TrialConfig, limits: OperatorLimits, out: Path
+    cryostat: Cryostat,
+    heating: TrialConfig,
+    limits: OperatorLimits,
+    out: Path,
+    *,
+    previous: Mapping[str, Sequence[Mapping[str, float]]] | None = None,
+    resumed_from: Sequence[str] = (),
 ) -> RoundTripTuning:
+    """Both directions, their optimizers already told of the `previous` trials."""
+
     def one(config: TrialConfig) -> BandTuning:
         direction = config.band.direction
         bounds = SEARCH_BOUNDS[direction]
-        return BandTuning.create(
+        points = (previous or {}).get(direction, ())
+        tuning = BandTuning.create(
             cryostat,
             config,
             limits,
@@ -204,9 +331,14 @@ def make_tuning(
                 "pid_search": {
                     "bounds": {k: list(v) for k, v in bounds.items()},
                     "objectives": list(OBJECTIVES),
+                    "resumed_from": list(resumed_from),
+                    "resumed_candidates": len(points),
                 },
             },
         )
+        if points:
+            tuning.seed(points, approved_by=limits.approved_by)
+        return tuning
 
     return RoundTripTuning(
         heating=one(heating),
@@ -339,6 +471,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="tiled server to write to (key from TILED_API_KEY); default: local",
     )
     parser.add_argument(
+        "--resume",
+        metavar="SESSION",
+        nargs="+",
+        type=session_folder,
+        default=[],
+        help=f"earlier sessions to carry on from: folders, or names in {OUTPUT}",
+    )
+    parser.add_argument(
         "--check", action="store_true", help="read the setup, write nothing, and exit"
     )
     args = parser.parse_args(argv)
@@ -356,7 +496,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         OperatorLimits.from_mapping(yaml.safe_load(LIMITS_FILE.read_text())), config
     )
 
-    out = Path.home() / "pid_optimization" / f"{datetime.now():%Y-%m-%d_%H%M%S}"
+    out = OUTPUT / f"{datetime.now():%Y-%m-%d_%H%M%S}"
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if not args.check:
         out.mkdir(parents=True)
@@ -407,6 +547,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         limits.overshoot_abort,
     )
 
+    previous = {}
+    if args.resume:
+        for band in (config.band, config.band.reversed()):
+            approved = [
+                Gains(*cryostat.scheduled_pids(t, band.heating)) for t in band.targets
+            ]
+            previous[band.direction] = load_previous(
+                args.resume, replace(config, band=band), approved
+            )
+        if not any(previous.values()):
+            log.error("Nothing to resume from: no earlier candidate can be used")
+            return 1
+
     setup: dict = {}
 
     def read_setup() -> MsgGenerator[None]:
@@ -427,7 +580,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     writer = start_tiled_writer(client, out)
     RE.subscribe(writer)
 
-    tuning = make_tuning(cryostat, config, limits, out)
+    tuning = make_tuning(
+        cryostat,
+        config,
+        limits,
+        out,
+        previous=previous,
+        resumed_from=[folder.name for folder in args.resume],
+    )
     done = run(RE, tuning, out, iterations=args.iterations, max_hours=args.max_hours)
     finish_writing(writer)
     check_saved(client, tuning)
