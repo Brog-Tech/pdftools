@@ -1,5 +1,7 @@
 import threading
+import time
 from collections import defaultdict
+from dataclasses import replace
 
 import bluesky.plan_stubs as bps
 import numpy as np
@@ -124,7 +126,13 @@ async def test_band_trial_runs_whole_band(RE: RunEngine, cryostat: Cryostat, con
     assert meta["config"]["targets"] == list(band.targets)
     assert docs["stop"][0]["exit_status"] == "success"
     streams = {d["name"] for d in docs["descriptor"]}
-    assert streams == {"reset", "pre_roll", "primary"}
+    assert streams == {
+        "reset",
+        "pre_roll",
+        "primary",
+        "step_scores",
+        "trial_scores",
+    }
 
     # Every step observed for its full window and scored.
     assert [s.target for s in result.steps] == list(band.targets)
@@ -345,6 +353,19 @@ async def test_conditions_must_match_earlier_trials(RE: RunEngine, cryostat: Cry
         )
 
 
+def follow(plan, cryostat: Cryostat, later: list[tuple[float, float]]):
+    """Run `plan`, setting the temperature to each (time, value) once it is due."""
+    msg = next(plan)
+    while True:
+        for item in [i for i in later if time.time() >= i[0]]:
+            later.remove(item)
+            set_mock_value(cryostat.loop_input.temp, item[1])
+        try:
+            msg = plan.send((yield msg))
+        except StopIteration as stop:
+            return stop.value
+
+
 def interrupt_after(plan, n_msgs: int, exc: BaseException):
     """Throw `exc` into `plan` after `n_msgs`, as RunEngine.abort() does."""
     msg = next(plan)
@@ -439,6 +460,9 @@ def test_safety_problem():
     assert "past target" in str(safety_problem(106.0, 100, True, LIMITS))
     assert safety_problem(96.0, 100, True, LIMITS) is None  # undershoot is fine
     assert "past target" in str(safety_problem(94.0, 100, False, LIMITS))
+    # Holding still: both ways count.
+    assert "past target" in str(safety_problem(106.0, 100, None, LIMITS))
+    assert "past target" in str(safety_problem(94.0, 100, None, LIMITS))
     assert "outside" in str(safety_problem(301.0, None, True, LIMITS))
     assert safety_problem(float("nan"), 100, True, LIMITS) is None
 
@@ -473,6 +497,93 @@ async def test_rescore_from_tiled(RE: RunEngine, cryostat: Cryostat, tiled_clien
             b.settling_time, abs=TIMING.sample_period
         )
     assert yield_.gains == CANDIDATE
+
+
+@pytest.mark.parametrize("config", [HEATING, COOLING], ids=["heating", "cooling"])
+async def test_scores_are_stored_in_tiled(
+    RE: RunEngine, cryostat: Cryostat, tiled_client, config
+):
+    """1.5 K past the first target, in the direction of travel."""
+    sign = 1 if config.band.heating else -1
+    later: list[tuple[float, float]] = []
+
+    def overshoot(value: float) -> None:
+        temp = cryostat.loop_input.temp
+        set_mock_value(temp, value + (1.5 * sign if value == 105 else 0))
+        if value == 105:
+            later.append((time.time() + 0.2, 105.0))
+
+    callback_on_mock_put(cryostat.loop.sp, overshoot)
+    set_mock_value(cryostat.loop_input.temp, config.band.start)
+    _, client = tiled_client
+    RE.subscribe(TiledWriter(client))
+    plan = follow(band_trial(cryostat, config, LIMITS, CANDIDATE), cryostat, later)
+    result = run(RE, plan).plan_result
+    stored = client[result.run_uid]
+
+    steps = stored["step_scores"].read()
+    prefix = "cryostat-pid_score-step-"
+    assert steps[prefix + "target"].values.tolist() == list(config.band.targets)
+    assert steps[prefix + "overshoot"].values == pytest.approx([1.5, 0.0])
+    trial = stored["trial_scores"].read()
+    prefix = "cryostat-pid_score-trial-"
+    assert trial[prefix + "direction"].values.tolist() == [config.band.direction]
+    assert trial[prefix + "status"].values.tolist() == ["ok"]
+    for key, value in result.score().summary().items():
+        assert trial[prefix + key].values == pytest.approx([value]), key
+    assert result_from_run(stored).score().steps[0].overshoot == pytest.approx(1.5)
+
+
+async def test_failed_trial_is_stored_with_its_reason(
+    RE: RunEngine, cryostat: Cryostat, tiled_client
+):
+    callback_on_mock_put(
+        cryostat.loop.p,
+        lambda v: set_mock_value(cryostat.loop_input.temp, 102.0) if v == 40 else None,
+    )
+    _, client = tiled_client
+    RE.subscribe(TiledWriter(client))
+    with pytest.raises(TrialAborted):
+        RE(band_trial(cryostat, HEATING, LIMITS, CANDIDATE))
+    stored = client.values().first()
+    assert "initial_condition" in stored.metadata["stop"]["reason"]
+    assert "pre_roll" in stored and "trial_scores" not in stored
+
+
+STEADY = replace(HEATING, timing=replace(TIMING, start_tolerance=0.2, start_dwell=0.2))
+
+
+async def test_gains_under_test_wait_for_a_steady_start(
+    RE: RunEngine, cryostat: Cryostat
+):
+    """The return stops 0.4 K off (inside `tolerance`) and recovers later."""
+    temp = cryostat.loop_input.temp
+    later: list[tuple[float, float]] = []
+
+    def arrive_low(value: float) -> None:
+        set_mock_value(temp, value - (0.4 if value == 100 else 0))
+        if value == 100:
+            later.append((time.time() + 0.6, 100.0))
+
+    callback_on_mock_put(cryostat.loop.sp, arrive_low)
+    plan = follow(band_trial(cryostat, STEADY, LIMITS, CANDIDATE), cryostat, later)
+    result = run(RE, plan).plan_result
+    assert result.reset_duration >= 0.8
+    # Approved gains throughout the recovery; candidate only once it was over.
+    assert 40 not in result.samples["reset"]["p"]
+    assert set(result.samples["pre_roll"]["temperature"]) == {100.0}
+
+
+async def test_never_steady_start_is_not_blamed_on_the_gains(
+    RE: RunEngine, cryostat: Cryostat
+):
+    callback_on_mock_put(
+        cryostat.loop.sp, lambda v: set_mock_value(cryostat.loop_input.temp, v - 0.4)
+    )
+    with pytest.raises(TrialAborted, match="not held within 0.2 K") as e:
+        RE(band_trial(cryostat, STEADY, LIMITS, CANDIDATE))
+    assert e.value.kind == "reset"
+    assert CANDIDATE.as_tuple() not in gain_writes(cryostat)
 
 
 async def test_moves_outside_trial_still_use_schedule(

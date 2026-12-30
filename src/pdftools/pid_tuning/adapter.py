@@ -40,6 +40,7 @@ from pdftools.pid_tuning.plans import (
     TrialAborted,
     TrialProgress,
     TrialResult,
+    TrialScores,
     band_trial,
 )
 from pdftools.pid_tuning.scoring import (
@@ -94,6 +95,7 @@ class TrialRecord:
     gains: Gains | None
     metrics: TrialMetrics
     summary: dict[str, float]
+    direction: str = ""
 
     @property
     def is_baseline(self) -> bool:
@@ -108,6 +110,7 @@ class TrialRecord:
             "P": g[0],
             "I": g[1],
             "D": g[2],
+            "direction": self.direction,
             "status": self.metrics.status,
             **self.summary,
         }
@@ -131,6 +134,7 @@ class BandTrialAcquisition:
 
     def __post_init__(self) -> None:
         self.progress = TrialProgress(name=f"{self.cryostat.name}-pid_trial")
+        self.scores = TrialScores(name=f"{self.cryostat.name}-pid_score")
 
     def run(
         self, gains: Gains | None, suggestion_id: Hashable | None
@@ -143,6 +147,7 @@ class BandTrialAcquisition:
             suggestion_id=suggestion_id,
             expected_conditions=self.reference_conditions,
             progress=self.progress,
+            scores=self.scores,
             md=self.md,
             stop_requested=self.stop_requested,
         )
@@ -184,6 +189,7 @@ class BandEvaluation:
             gains=result.gains,
             metrics=metrics,
             summary=metrics.summary(),
+            direction=result.config.band.direction,
         )
         self.records.append(rec)
         return rec
@@ -400,72 +406,6 @@ class BandTuning:
 
         return (yield from optimize(self.problem(), iterations=iterations, n_points=1))
 
-    def optimize_unattended(
-        self,
-        iterations: int,
-        *,
-        max_duration: float = math.inf,
-        max_consecutive_failures: int = 3,
-        retry_delay: float = 60.0,
-        after_trial: Callable[[], None] | None = None,
-    ) -> MsgGenerator[str]:
-        """A baseline, then `iterations` candidates, without an operator present.
-
-        Unlike `optimize`, one bad trial does not end the run: it is marked
-        failed, `band_trial` puts the approved gains back, and the next
-        candidate follows after `retry_delay` seconds. The run does end early,
-        re-raising the error, on a safety abort, a heater or sensor setup that
-        is wrong or has changed, any unexpected error, or
-        `max_consecutive_failures` failures in a row.
-
-        No trial is started once `max_duration` seconds have passed.
-        `after_trial` is called after every trial, failed or not, e.g. to save
-        results; an error in it is logged and does not stop the run.
-
-        Returns why it finished.
-        """
-        from bluesky_adaptive.plans import optimize_step
-
-        start = time.time()
-        failures = 0
-        n = 0  # candidates started; the baseline is repeated until it works
-        while n < iterations:
-            stop_requested = self.acquisition.stop_requested
-            if stop_requested is not None and stop_requested():
-                return f"stop requested after {n} of {iterations} candidates"
-            if time.time() - start >= max_duration:
-                return f"time limit reached after {n} of {iterations} candidates"
-            is_baseline = self.baseline_record is None or (
-                self.baseline_record.metrics.status == "invalid"
-            )
-            if is_baseline:
-                label = "baseline"
-            else:
-                n += 1
-                label = f"candidate {n}/{iterations}"
-            logger.info("%s: starting", label)
-            try:
-                if is_baseline:
-                    yield from self.baseline()
-                else:
-                    yield from optimize_step(self.problem(), 1)
-            except (TrialAborted, TrialInvalid, FailedStatus, TimeoutError) as e:
-                failures += 1
-                logger.warning("%s: failed (%d in a row): %r", label, failures, e)
-                stop = isinstance(e, TrialAborted) and e.kind in STOP_KINDS
-                if stop or failures >= max_consecutive_failures:
-                    raise
-                yield from bps.sleep(retry_delay)
-            else:
-                failures = 0
-                logger.info("%s: done", label)
-            if after_trial is not None:
-                try:
-                    after_trial()
-                except Exception:
-                    logger.exception("Saving results failed; carrying on")
-        return f"all {iterations} candidates run"
-
     def seed(self, points: Sequence[Mapping[str, float]], *, approved_by: str) -> None:
         """Give comparable historical trials to the optimizer.
 
@@ -487,6 +427,126 @@ class BandTuning:
 
     def pareto(self) -> list[TrialRecord]:
         return self.evaluation.pareto()
+
+
+@dataclass
+class RoundTripTuning:
+    """Heating and cooling gains tuned separately over the same band.
+
+    The cryostat goes up the band with heating gains under test and back down
+    with cooling gains under test, so the way back is a trial too rather than
+    one long move. Each direction has its own optimizer, baseline and results;
+    neither sees the other's.
+    """
+
+    heating: BandTuning
+    cooling: BandTuning
+
+    def __post_init__(self) -> None:
+        up, down = self.heating.config.band, self.cooling.config.band
+        if not up.heating or down != up.reversed():
+            raise ValueError("cooling must cover the heating band in reverse")
+        if self.heating.optimizer is self.cooling.optimizer:
+            raise ValueError("heating and cooling need separate optimizers")
+
+    @property
+    def tunings(self) -> tuple[BandTuning, BandTuning]:
+        return (self.heating, self.cooling)
+
+    def optimize_unattended(
+        self,
+        iterations: int,
+        *,
+        max_duration: float = math.inf,
+        max_consecutive_failures: int = 3,
+        retry_delay: float = 60.0,
+        after_trial: Callable[[], None] | None = None,
+    ) -> MsgGenerator[str]:
+        """A baseline and `iterations` scored candidates in each direction.
+
+        The directions alternate, starting with heating. One bad trial does
+        not end the run. If it was aborted, `band_trial` has sent the cryostat
+        back to where that leg starts, with approved gains, so the same
+        direction is tried again after `retry_delay` seconds with the next
+        candidate. Failed candidates do not count towards `iterations`.
+
+        The run does end early, re-raising the error, on a safety abort, a
+        heater or sensor setup that is wrong or has changed, any unexpected
+        error, or `max_consecutive_failures` failures in a row.
+
+        No trial is started once `max_duration` seconds have passed.
+        `after_trial` is called after every trial, failed or not, e.g. to save
+        results; an error in it is logged and does not stop the run.
+
+        Returns why it finished.
+        """
+        from bluesky_adaptive.plans import optimize_step
+
+        start = time.time()
+        failures = 0
+        done = {"heating": 0, "cooling": 0}
+        tuning = self.heating
+
+        def progress() -> str:
+            return (
+                f"{done['heating']} heating and {done['cooling']} cooling "
+                f"candidates of {iterations} each"
+            )
+
+        while min(done.values()) < iterations or not all(
+            _has_baseline(t) for t in self.tunings
+        ):
+            acquisition = tuning.acquisition
+            direction = tuning.config.band.direction
+            if acquisition.stop_requested is not None and acquisition.stop_requested():
+                return f"stop requested after {progress()}"
+            if time.time() - start >= max_duration:
+                return f"time limit reached after {progress()}"
+            is_baseline = not _has_baseline(tuning)
+            label = f"{direction} " + (
+                "baseline"
+                if is_baseline
+                else f"candidate {done[direction] + 1}/{iterations}"
+            )
+            logger.info("%s: starting", label)
+            travelled = len(acquisition.results)
+            try:
+                if is_baseline:
+                    yield from tuning.baseline()
+                else:
+                    yield from optimize_step(tuning.problem(), 1)
+            except (TrialAborted, TrialInvalid, FailedStatus, TimeoutError) as e:
+                failures += 1
+                logger.warning("%s: failed (%d in a row): %r", label, failures, e)
+                stop = isinstance(e, TrialAborted) and e.kind in STOP_KINDS
+                if stop or failures >= max_consecutive_failures:
+                    raise
+                yield from bps.sleep(retry_delay)
+            else:
+                failures = 0
+                if not is_baseline:
+                    done[direction] += 1
+                logger.info("%s: done", label)
+            if after_trial is not None:
+                try:
+                    after_trial()
+                except Exception:
+                    logger.exception("Saving results failed; carrying on")
+            # Both directions must run with the same heater and sensor setup.
+            for t in self.tunings:
+                if t.acquisition.reference_conditions is None:
+                    t.acquisition.reference_conditions = (
+                        acquisition.reference_conditions
+                    )
+            # A leg that was completed, scored or not, ends where the other starts.
+            if len(acquisition.results) > travelled:
+                tuning = self.cooling if tuning is self.heating else self.heating
+        return f"all trials run: {progress()}"
+
+
+def _has_baseline(tuning: BandTuning) -> bool:
+    rec = tuning.baseline_record
+    return rec is not None and rec.metrics.status != "invalid"
 
 
 def _within(gains: Gains, limits: OperatorLimits) -> bool:

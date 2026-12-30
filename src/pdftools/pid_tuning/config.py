@@ -143,6 +143,10 @@ class BandSpec:
     def upper(self) -> float:
         return max(self.start, self.stop)
 
+    def reversed(self) -> "BandSpec":
+        """The same band travelled the other way."""
+        return BandSpec(self.stop, self.start, -self.step, self.ramp_rate)
+
     def ramp_time(self, delta: float) -> float:
         """Seconds the setpoint takes to ramp through `delta` K."""
         return abs(delta) / self.ramp_rate * 60.0
@@ -184,6 +188,12 @@ class TrialTiming:
     gain_settle
         Longest (s) the P/I/D readbacks may take to show newly written gains.
         The controller is polled, so they lag the write by a few seconds.
+    start_tolerance, start_dwell
+        Before the gains under test are written, the approved gains must have
+        held the temperature within `start_tolerance` (K, default `tolerance`)
+        of `start` for `start_dwell` seconds without a break. Otherwise the
+        gains under test inherit a recovery that is not theirs. With
+        `start_dwell` 0 the return only has to arrive.
     """
 
     tolerance: float
@@ -195,12 +205,16 @@ class TrialTiming:
     sample_period: float = 1.0
     max_gap: float = field(default=-1.0)
     gain_settle: float = 10.0
+    start_tolerance: float = -1.0
+    start_dwell: float = 0.0
 
     def __post_init__(self) -> None:
         for f in fields(self):
             _finite(f.name, getattr(self, f.name))
         if self.max_gap < 0:
             object.__setattr__(self, "max_gap", 3.0 * self.sample_period)
+        if self.start_tolerance < 0:
+            object.__setattr__(self, "start_tolerance", self.tolerance)
         for name in (
             "tolerance",
             "dwell",
@@ -211,6 +225,7 @@ class TrialTiming:
             "sample_period",
             "max_gap",
             "gain_settle",
+            "start_tolerance",
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
@@ -220,6 +235,10 @@ class TrialTiming:
             raise ValueError("steady_window must not be longer than settle_window")
         if self.pre_roll < self.dwell:
             raise ValueError("pre_roll must be at least dwell")
+        if self.start_tolerance > self.tolerance:
+            raise ValueError("start_tolerance must not be wider than tolerance")
+        if not 0 <= self.start_dwell < self.reset_timeout:
+            raise ValueError("start_dwell must be 0 or more and below reset_timeout")
         if self.max_gap < self.sample_period:
             raise ValueError("max_gap must be at least sample_period")
 

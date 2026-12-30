@@ -7,14 +7,19 @@ messages. One trial is one run:
    then read the heater and sensor setup and refuse to start if it is not
    within the approved limits or differs from `expected_conditions`.
 2. ``reset`` stream: with the approved schedule gains, return to
-   ``band.start`` and wait until settled (at most ``reset_timeout``).
+   ``band.start`` and wait until settled (at most ``reset_timeout``). With
+   ``start_dwell`` set, also wait there until the approved gains have held it
+   within ``start_tolerance`` for that long.
 3. ``pre_roll`` stream: write the candidate gains (gain scheduling off) and
    hold at ``band.start`` for ``pre_roll`` seconds. The last ``dwell``
    seconds must be within ``tolerance`` or the trial is aborted.
 4. ``primary`` stream: for each target, write the setpoint through the
    `Cryostat` move (limits, settle check) and sample for a fixed window of
    ramp time plus ``settle_window`` seconds.
-5. Cleanup, always: restore the ramp rate and move settings, write the
+5. ``step_scores`` stream (one event per step) and ``trial_scores`` stream (one
+   event): the metrics of `pdftools.pid_tuning.scoring`, so a stored run holds
+   its own result. An aborted trial has none; its stop document says why.
+6. Cleanup, always: restore the ramp rate and move settings, write the
    approved schedule gains for where the setpoint now is, and switch gain
    scheduling back on. After a failure or abort the setpoint is sent back to
    ``band.start`` (and the heater turned off if ``on_abort="heater_off"``).
@@ -58,6 +63,7 @@ from pdftools.pid_tuning.config import (
     check_trial,
 )
 from pdftools.pid_tuning.scoring import (
+    STEP_METRICS,
     ScoreSpec,
     StepWindow,
     TrialMetrics,
@@ -116,6 +122,79 @@ class TrialProgress(StandardReadable):
             self.step_target = soft_signal_rw(float, initial_value=math.nan)
             self.step_start = soft_signal_rw(float, initial_value=math.nan)
         super().__init__(name=name)
+
+
+# Per-step values saved in the "step_scores" stream (see `StepMetrics`).
+STEP_SCORES: dict[str, type] = {
+    "index": int,
+    "previous_target": float,
+    "target": float,
+    "valid": bool,
+    "settled": bool,
+    "settling_time": float,
+    "settling_time_censored": float,
+    "overshoot": float,
+    "overshoot_fraction": float,
+    "iae": float,
+    "mean_abs_error": float,
+    "steady_offset": float,
+    "steady_std": float,
+    "steady_p2p": float,
+}
+# Values saved in the "trial_scores" stream (see `TrialMetrics.summary`).
+TRIAL_SCORES: dict[str, type] = {
+    "status": str,
+    "problems": str,
+    **dict.fromkeys(("n_steps", "n_unsettled", "n_invalid"), float),
+    **{f"{m}_{a}": float for m in STEP_METRICS for a in ("mean", "worst")},
+    **{f"{m}_worst_step": float for m in STEP_METRICS},
+    "iae_total": float,
+}
+
+
+class ScoreTable(StandardReadable):
+    """Soft signals that put one row of scores into a stream."""
+
+    def __init__(self, columns: Mapping[str, type], name: str = "") -> None:
+        self._columns = tuple(columns)
+        with self.add_children_as_readables():
+            self.direction = soft_signal_rw(str, initial_value="")
+            for key, datatype in columns.items():
+                setattr(self, key, soft_signal_rw(datatype))
+        super().__init__(name=name)
+
+    def save(
+        self, stream: str, direction: str, values: Mapping[str, Any]
+    ) -> MsgGenerator[None]:
+        args: list[Any] = [self.direction, direction]
+        for key in self._columns:
+            args += [getattr(self, key), values[key]]
+        yield from bps.mv(*args)
+        yield from bps.trigger_and_read([self], name=stream)
+
+
+class TrialScores:
+    """The two score tables of a trial, reusable from one trial to the next."""
+
+    def __init__(self, name: str) -> None:
+        self.steps = ScoreTable(STEP_SCORES, name=f"{name}-step")
+        self.trial = ScoreTable(TRIAL_SCORES, name=f"{name}-trial")
+
+    def save(self, metrics: TrialMetrics, direction: str) -> MsgGenerator[None]:
+        yield from ensure_connected(self.steps, self.trial)
+        for step in metrics.steps:
+            yield from self.steps.save("step_scores", direction, step.to_dict())
+        problems = [*metrics.problems]
+        problems += [f"step {s.index}: {s.problem}" for s in metrics.steps if s.problem]
+        yield from self.trial.save(
+            "trial_scores",
+            direction,
+            {
+                "status": metrics.status,
+                "problems": "; ".join(problems),
+                **metrics.summary(),
+            },
+        )
 
 
 @dataclass(repr=False)
@@ -277,13 +356,15 @@ def condition_problems(
 def safety_problem(
     temperature: float,
     target: float | None,
-    heating: bool,
+    heating: bool | None,
     limits: OperatorLimits,
 ) -> str | None:
     """Why a temperature reading must stop the trial, or None.
 
-    `target` None checks only the absolute range (used while resetting).
-    Non-finite readings are handled by the missing-data check instead.
+    "Past the target" means above it when heating and below it when cooling;
+    `heating` None (holding still) counts both. `target` None checks only the
+    absolute range (used while resetting). Non-finite readings are handled by
+    the missing-data check instead.
     """
     if not math.isfinite(temperature):
         return None
@@ -295,6 +376,8 @@ def safety_problem(
     if target is None:
         return None
     past = temperature - target if heating else target - temperature
+    if heating is None:
+        past = abs(temperature - target)
     if past > limits.overshoot_abort:
         return (
             f"temperature {temperature:.3f} K is {past:.3f} K past target "
@@ -317,7 +400,7 @@ class _Recorder:
     last_valid: float = field(default_factory=time.time)
 
     def sample(
-        self, stream: str, target: float | None, heating: bool
+        self, stream: str, target: float | None, heating: bool | None
     ) -> MsgGenerator[dict[str, Any]]:
         reading = yield from bps.trigger_and_read(self.readables, name=stream)
         now = time.time()
@@ -347,7 +430,7 @@ class _Recorder:
         end: float | None,
         status: Any | None = None,
         target: float | None = None,
-        heating: bool = True,
+        heating: bool | None = None,
     ) -> MsgGenerator[None]:
         """Sample every `period` until `end` has passed and `status` is done."""
         start = time.time()
@@ -359,6 +442,33 @@ class _Recorder:
                 return
             n += 1
             yield from bps.sleep(max(0.0, start + n * period - time.time()))
+
+    def until_steady(
+        self,
+        stream: str,
+        period: float,
+        target: float,
+        tolerance: float,
+        dwell: float,
+        deadline: float,
+    ) -> MsgGenerator[None]:
+        """Sample until `dwell` s in a row are within `tolerance` of `target`."""
+        since = None
+        while True:
+            row = yield from self.sample(stream, None, None)
+            if abs(row["temperature"] - target) <= tolerance:  # False for NaN
+                since = row["time"] if since is None else since
+                if row["time"] - since >= dwell:
+                    return
+            else:
+                since = None
+            if row["time"] >= deadline:
+                raise TrialAborted(
+                    "reset",
+                    f"not held within {tolerance:g} K of {target:g} K for "
+                    f"{dwell:g} s before the timeout (now {row['temperature']:.3f} K)",
+                )
+            yield from bps.sleep(period)
 
     def arrays(self) -> dict[str, dict[str, np.ndarray]]:
         out = {}
@@ -383,6 +493,7 @@ def band_trial(
     suggestion_id: Hashable | None = None,
     expected_conditions: Mapping[str, Any] | None = None,
     progress: TrialProgress | None = None,
+    scores: TrialScores | None = None,
     md: Mapping[str, Any] | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> MsgGenerator[TrialResult]:
@@ -421,6 +532,7 @@ def band_trial(
 
     loop = cryostat.loop
     progress = progress or TrialProgress(name=f"{cryostat.name}-pid_trial")
+    scores = scores or TrialScores(name=f"{cryostat.name}-pid_score")
     trial_id = trial_id or uuid.uuid4().hex[:12]
     keys: dict[str, SignalR] = {
         "temperature": cryostat.loop_input.temp,
@@ -529,6 +641,17 @@ def band_trial(
                 "reset", timing.sample_period, None, status=status, target=None
             )
             yield from bps.wait(group="pid_reset")
+            if timing.start_dwell > 0:
+                # The move gives up after a time based on its distance, which is
+                # short when already near `start`: judge arrival here instead.
+                yield from rec.until_steady(
+                    "reset",
+                    timing.sample_period,
+                    band.start,
+                    timing.start_tolerance,
+                    timing.start_dwell,
+                    t_reset + timing.reset_timeout,
+                )
             reset_duration = time.time() - t_reset
             reached = rec.rows["reset"][-1]["temperature"]
             if not abs(reached - band.start) <= timing.tolerance:
@@ -555,7 +678,7 @@ def band_trial(
                 timing.sample_period,
                 t_pre + timing.pre_roll,
                 target=band.start,
-                heating=band.heating,
+                heating=None,
             )
             _check_pre_roll(rec.rows["pre_roll"], band.start, timing)
 
@@ -593,7 +716,7 @@ def band_trial(
                 )
 
             end_conditions = yield from read_conditions(cryostat)
-            return TrialResult(
+            result = TrialResult(
                 trial_id=trial_id,
                 run_uid=uid,
                 suggestion_id=suggestion_id,
@@ -606,6 +729,8 @@ def band_trial(
                 samples=rec.arrays(),
                 end_conditions=end_conditions,
             )
+            yield from scores.save(result.score(), band.direction)
+            return result
 
         def close_failed(e: Exception) -> MsgGenerator[None]:
             status = "abort" if isinstance(e, RequestAbort | GeneratorExit) else "fail"
@@ -837,6 +962,7 @@ __all__: list[str] = [
     "TrialAborted",
     "TrialProgress",
     "TrialResult",
+    "TrialScores",
     "band_trial",
     "condition_problems",
     "read_conditions",

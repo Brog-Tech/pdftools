@@ -14,6 +14,7 @@ from pdftools.pid_tuning.adapter import (
     BandEvaluation,
     BandTrialAcquisition,
     BandTuning,
+    RoundTripTuning,
     TrialInvalid,
     make_ax_optimizer,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "BandTuning",
     "Gains",
     "OperatorLimits",
+    "RoundTripTuning",
     "ScoreSpec",
     "TrialAborted",
     "TrialConfig",

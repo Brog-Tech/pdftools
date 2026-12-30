@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from pdftools.lakeshore import Lakeshore336RangeSelect
@@ -42,6 +44,9 @@ def test_band_heating_and_cooling():
     assert not down.heating and down.targets == (175, 150, 125, 100)
     assert (down.lower, down.upper) == (100, 200)
     assert up.ramp_time(20) == 240.0
+    back = up.reversed()
+    assert back.targets == (180, 160, 140, 120, 100) and not back.heating
+    assert back.reversed() == up
     # Floating point steps still end exactly on stop.
     assert BandSpec(start=10, stop=10.3, step=0.1, ramp_rate=1).targets[-1] == 10.3
 
@@ -72,6 +77,11 @@ def test_timing_validation():
         TrialTiming(1, 60, 600, 60, 30, 100)
     with pytest.raises(ValueError, match="steady_window"):
         TrialTiming(1, 60, 600, 700, 60, 100)
+    assert TIMING.start_tolerance == TIMING.tolerance and TIMING.start_dwell == 0
+    with pytest.raises(ValueError, match="start_tolerance"):
+        replace(TIMING, start_tolerance=2 * TIMING.tolerance)
+    with pytest.raises(ValueError, match="start_dwell"):
+        replace(TIMING, start_dwell=TIMING.reset_timeout)
 
 
 def test_limits_have_no_defaults_and_name_what_is_missing():
