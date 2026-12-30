@@ -118,6 +118,7 @@ async def test_cryostat_readback_is_control_input(
         "cryostat-loop-ramp",
         "cryostat-loop-range",
         "cryostat-loop-loop_in_rb",
+        "cryostat-auto_pid",
     }
 
 

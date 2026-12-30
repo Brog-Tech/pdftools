@@ -10,6 +10,7 @@ from tiled.client import simple
 
 from pdftools.detectors import XSPDetector
 from pdftools.lakeshore import Cryostat, Lakeshore336
+from pdftools.plans import *
 
 # Create our RunEngine instance
 RE: RunEngine = RunEngine(
@@ -55,6 +56,6 @@ with init_devices():
             1, lake.input_c, tolerance=1.0, settle_time=10, error_on_move_timeout=False
         )
     )
-    lambda1 = XSPDetector(
-        "XF:28ID1-ES{Lambda-Det:1}", ADWriterFactory.tiff(path_provider), name="lambda1"
-    )
+    # lambda1 = XSPDetector(
+    #     "XF:28ID1-ES{Lambda-Det:1}", ADWriterFactory.tiff(path_provider), name="lambda1"
+    # )

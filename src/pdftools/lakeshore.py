@@ -81,6 +81,17 @@ LOOP_NUMBERS = (1, 2, 3, 4)
 PIDTable = tuple[Sequence[float], Sequence[tuple[float, float, float]]]
 
 
+def lookup_pids(table: PIDTable, target: float) -> tuple[float, float, float]:
+    """Return the (P, I, D) that `table` gives for a move to `target`.
+
+    Targets below ``thresholds[0]`` use ``pids[0]``; a target equal to a
+    threshold uses the entry above it.
+    """
+    thresholds, pids = table
+    p, i, d = pids[bisect(thresholds, target)]
+    return (p, i, d)
+
+
 class Lakeshore336Input(EpicsDevice, StandardReadable):
     """One temperature sensor input (A, B, C or D) on a Lake Shore 336.
 
@@ -256,6 +267,8 @@ class Lakeshore336Loop(EpicsDevice, StandardReadable, StandardMovable[float]):
     loop_in_sel, loop_in_rb
         The sensor input the controller uses for this loop (set and readback).
         Call `select_input()` to make the hardware match `loop_input`.
+    output
+        Heater output in percent of the selected range (read only).
     autotune
         Controller autotune mode.
     tolerance, settle_time
@@ -351,6 +364,8 @@ class Lakeshore336Loop(EpicsDevice, StandardReadable, StandardMovable[float]):
     loop_in_rb: A[
         SignalR[Lakeshore336LoopInput], PvSuffix("Out-Sts"), Format.CONFIG_SIGNAL
     ]
+
+    output: A[SignalR[float], PvSuffix("Out-I")]  # Heater output, % of range
 
     def __init__(
         self,
@@ -567,7 +582,7 @@ class CryostatLogic(Lakeshore336LoopLogic):
     - refuses targets outside ``[min_temp, max_temp]``;
     - picks PID gains from `heating_pids` or `cooling_pids` by the target
       temperature and the direction of travel, leaving them unchanged for
-      moves smaller than `pid_deadband`;
+      moves smaller than `pid_deadband` or while `auto_pid` is False;
     - works out the timeout from the ramp rate, the settle time and
       `timeout_buffer`.
 
@@ -579,6 +594,7 @@ class CryostatLogic(Lakeshore336LoopLogic):
     i: SignalRW[float]
     d: SignalRW[float]
     ramp: SignalRW[float]
+    auto_pid: SignalR[bool]
     min_temp: float
     max_temp: float
     pid_deadband: float
@@ -594,15 +610,23 @@ class CryostatLogic(Lakeshore336LoopLogic):
                 f"[{self.min_temp}, {self.max_temp}]"
             )
 
-    async def set_pids(self, delta: float, new_position: float) -> None:
+    def scheduled_pids(
+        self, delta: float, new_position: float
+    ) -> tuple[float, float, float] | None:
+        """The gains the schedule gives for this move, or None to keep them."""
         if delta > self.pid_deadband:
-            temp_thresholds, pids = self.heating_pids
-        elif delta < -self.pid_deadband:
-            temp_thresholds, pids = self.cooling_pids
-        else:
-            return
+            return lookup_pids(self.heating_pids, new_position)
+        if delta < -self.pid_deadband:
+            return lookup_pids(self.cooling_pids, new_position)
+        return None
 
-        _p, _i, _d = pids[bisect(temp_thresholds, new_position)]
+    async def set_pids(self, delta: float, new_position: float) -> None:
+        if not await self.auto_pid.get_value():
+            return
+        pids = self.scheduled_pids(delta, new_position)
+        if pids is None:
+            return
+        _p, _i, _d = pids
         await asyncio.gather(self.p.set(_p), self.i.set(_i), self.d.set(_d))
 
     async def calculate_timeout(
@@ -657,7 +681,7 @@ class Cryostat(StandardReadable, StandardMovable[float]):
 
     1. checks the target is within ``[min_temp, max_temp]``;
     2. sets PID gains from `heating_pids` or `cooling_pids`, unless the move
-       is smaller than `pid_deadband`;
+       is smaller than `pid_deadband` or `auto_pid` is False;
     3. writes the setpoint and waits until the temperature stays within the
        loop's `tolerance` for the loop's `settle_time`;
     4. times out after ``distance / ramp rate + settle_time + timeout_buffer``
@@ -670,6 +694,10 @@ class Cryostat(StandardReadable, StandardMovable[float]):
     With `error_on_move_timeout` False (the default) a move that times out
     prints a warning and the plan carries on; with True it raises
     ``TimeoutError``. All three are recorded in each scan's configuration.
+
+    `auto_pid` is a soft signal (default True, recorded as configuration).
+    While it is False, moves leave the P/I/D gains as they are, e.g. while a
+    tuning trial holds candidate gains: ``bps.mv(cryostat.auto_pid, False)``.
 
     Parameters
     ----------
@@ -745,6 +773,8 @@ class Cryostat(StandardReadable, StandardMovable[float]):
         self.heater_range = heater_range
 
         self.loop = loop
+        with self.add_children_as_readables(Format.CONFIG_SIGNAL):
+            self.auto_pid = soft_signal_rw(bool, initial_value=True)
         self.add_readables([self.movable_logic.readback], Format.HINTED_SIGNAL)
         self.add_readables([loop.sp, loop.sprdk], Format.CONFIG_SIGNAL)
         self.add_readables(
@@ -768,6 +798,42 @@ class Cryostat(StandardReadable, StandardMovable[float]):
         """The sensor input the cryostat's temperature is read from."""
         return self.loop.loop_input
 
+    @property
+    def heating_pids(self) -> PIDTable:
+        """The PID table used when heating (read only)."""
+        return self._heating_pids
+
+    @property
+    def cooling_pids(self) -> PIDTable:
+        """The PID table used when cooling (read only)."""
+        return self._cooling_pids
+
+    @property
+    def pid_deadband(self) -> float:
+        """Moves smaller than this (K) keep the current gains."""
+        return self._pid_deadband
+
+    @property
+    def min_temp(self) -> float:
+        """Lowest target the cryostat accepts, in K."""
+        return self._min_temp
+
+    @property
+    def max_temp(self) -> float:
+        """Highest target the cryostat accepts, in K."""
+        return self._max_temp
+
+    def scheduled_pids(
+        self, target: float, heating: bool
+    ) -> tuple[float, float, float]:
+        """The gains this cryostat's schedule gives for a move to `target`.
+
+        Pure lookup, nothing is written. `heating` picks the table.
+        """
+        return lookup_pids(
+            self._heating_pids if heating else self._cooling_pids, target
+        )
+
     @cached_property
     def movable_logic(self) -> CryostatLogic:
         return CryostatLogic(
@@ -781,6 +847,7 @@ class Cryostat(StandardReadable, StandardMovable[float]):
             i=self.loop.i,
             d=self.loop.d,
             ramp=self.loop.ramp,
+            auto_pid=self.auto_pid,
             min_temp=self._min_temp,
             max_temp=self._max_temp,
             pid_deadband=self._pid_deadband,

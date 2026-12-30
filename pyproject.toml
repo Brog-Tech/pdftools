@@ -30,6 +30,9 @@ profiles = [
     "pyside6>=6.9,<6.10",
     "qtpy>=2.4.3",
 ]
+tuning = [
+    "bluesky-adaptive[ax]>=1.0.1,<2",
+]
 
 [dependency-groups]
 dev = [
@@ -56,6 +59,7 @@ dev = [
     "h5py>=3.16.0",
     "ipython",
     "pyzmq>=27.1.0",
+    "bluesky-adaptive>=1.0.1,<2",
 ]
 
 [project.scripts]

@@ -1,0 +1,40 @@
+# Operator-approved limits for PID tuning trials on the PDF cryostat.
+#
+# Every value is deliberately blank. Fill them in with the responsible
+# operator, copy this file outside the repository, and load it with
+# OperatorLimits.from_mapping(yaml.safe_load(...)). Loading fails and lists
+# every blank or unknown key, so trials cannot start on guessed limits.
+#
+# These limits are in addition to the Cryostat's own min_temp/max_temp and
+# the Lake Shore 336's hardware limits, which still apply.
+
+# Allowed gain ranges, [low, high]. The 336 itself accepts P 0.1-1000,
+# I 0.1-1000, D 0-200.
+p: [1, 150]
+i: [1, 50]
+d: [0,30]
+
+# Coldest and hottest temperature (K) a trial may command or reach. A reading
+# outside this range aborts the trial.
+min_temp: 5
+max_temp: 450
+
+# Fastest setpoint ramp (K/min) a trial may use.
+max_ramp_rate: 10
+
+# Heater ranges trials may run with, e.g. ["RANGE 3"]. The trial only checks
+# the range; it never changes it (except to OFF on abort if asked).
+heater_ranges: ["RANGE 3"]
+
+# Largest heater max current (A) the controller may be set to during trials.
+max_heater_current: 2
+
+# Longest one trial may take, including the return to start (s).
+max_trial_duration: 9999999999
+
+# Abort when the temperature passes the current target by this much (K) in
+# the direction of travel.
+overshoot_abort: 50
+
+# Who approved these values.
+approved_by: KB
